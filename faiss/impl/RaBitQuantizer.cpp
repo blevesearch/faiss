@@ -169,6 +169,81 @@ void RaBitQuantizer::compute_codes_core(
     }
 }
 
+namespace {
+
+// Decode multi-bit codes. A coordinate stores total = (sign << ex_bits) | ex,
+// which stands for xu = total - (2^ex_bits - 0.5), that is +-(magnitude + 0.5).
+// The residual is rebuilt as (||r|| / ipnorm) * xu with ipnorm = <xu, r> /
+// ||r||: the same unbiased scale as the 1-bit decode and the multi-bit L2
+// estimator, so <q, decoded - c> is that estimator's <q, r>.
+// |f_rescale_ex| is 2 ||r|| / ipnorm for L2 and ||r|| / ipnorm for IP. Only
+// its sign differs between the IP factor forms, so the absolute value is used.
+void decode_multibit(
+        const uint8_t* codes,
+        float* x,
+        size_t n,
+        size_t d,
+        size_t ex_bits,
+        size_t code_size,
+        MetricType metric_type,
+        const float* centroid) {
+    const size_t sign_size = (d + 7) / 8;
+    const size_t ex_size = (d * ex_bits + 7) / 8;
+    const uint32_t ex_mask = (1u << ex_bits) - 1;
+    const float cb = -(static_cast<float>(1u << ex_bits) - 0.5f);
+    const float rescale_to_scale =
+            (metric_type == MetricType::METRIC_L2) ? 0.5f : 1.0f;
+
+#pragma omp parallel for if (n > 1000)
+    for (int64_t i = 0; i < n; i++) {
+        const uint8_t* code = codes + i * code_size;
+        const uint8_t* sign_bits = code;
+        const uint8_t* ex_code =
+                code + sign_size + sizeof(SignBitFactorsWithError);
+        const ExtraBitsFactors* ex_fac =
+                reinterpret_cast<const ExtraBitsFactors*>(ex_code + ex_size);
+        // The encoder stores a vector equal to its centroid as f_add_ex = 0
+        // and f_rescale_ex = 1. Other codes store f_rescale_ex < 0, so these
+        // two values mark a zero residual.
+        const bool zero_residual =
+                ex_fac->f_add_ex == 0.0f && ex_fac->f_rescale_ex == 1.0f;
+        const float scale = zero_residual
+                ? 0.0f
+                : std::abs(ex_fac->f_rescale_ex) * rescale_to_scale;
+        float* xi = x + i * d;
+
+        size_t bit_pos = 0;
+        for (size_t j = 0; j < d; j++, bit_pos += ex_bits) {
+            const uint32_t sign = (sign_bits[j >> 3] >> (j & 7)) & 1;
+            // compute_code_size allows nb_bits <= 9, so ex_bits <= 8 and an ex
+            // code spans at most two bytes. The byte after the last ex-code
+            // byte is the first byte of ExtraBitsFactors, so the two-byte read
+            // stays inside the code.
+            const size_t byte = bit_pos >> 3;
+            const uint32_t window = ex_code[byte] |
+                    (static_cast<uint32_t>(ex_code[byte + 1]) << 8);
+            const uint32_t ex = (window >> (bit_pos & 7)) & ex_mask;
+            const uint32_t total = (sign << ex_bits) | ex;
+            // The encoder stores a residual coordinate of exactly 0 as
+            // total = 0, the bytes of the most negative value. A centroid
+            // value of exactly 0 almost always means the dimension is 0 in
+            // every vector of the cluster (zero padding, an unused feature),
+            // so total = 0 there is decoded as 0. Without a centroid every
+            // dimension would match, so the check needs one. The centroid is
+            // tested first: total = 0 is common at low nb_bits and would make
+            // the branch hard to predict.
+            if (centroid != nullptr && centroid[j] == 0.0f && total == 0) {
+                xi[j] = 0.0f;
+                continue;
+            }
+            const float xu = static_cast<float>(total) + cb;
+            xi[j] = scale * xu + ((centroid == nullptr) ? 0.0f : centroid[j]);
+        }
+    }
+}
+
+} // namespace
+
 void RaBitQuantizer::decode(const uint8_t* codes, float* x, size_t n) const {
     decode_core(codes, x, n, centroid);
 }
@@ -184,6 +259,12 @@ void RaBitQuantizer::decode_core(
     const float inv_d_sqrt = (d == 0) ? 1.0f : (1.0f / std::sqrt((float)d));
     const size_t ex_bits = nb_bits - 1;
 
+    if (ex_bits > 0) {
+        decode_multibit(
+                codes, x, n, d, ex_bits, code_size, metric_type, centroid_in);
+        return;
+    }
+
 #pragma omp parallel for if (n > 1000)
     for (int64_t i = 0; i < n; i++) {
         const uint8_t* code = codes + i * code_size;
@@ -191,14 +272,8 @@ void RaBitQuantizer::decode_core(
         // split the code into parts
         const uint8_t* binary_data = code;
 
-        // Cast to appropriate type based on nb_bits
-        // For 1-bit: use SignBitFactors (8 bytes)
-        // For multi-bit: use SignBitFactorsWithError (12 bytes, but only first
-        // 8 bytes used for decode)
-        const SignBitFactors* fac = (ex_bits == 0)
-                ? reinterpret_cast<const SignBitFactors*>(code + (d + 7) / 8)
-                : reinterpret_cast<const SignBitFactorsWithError*>(
-                          code + (d + 7) / 8);
+        const SignBitFactors* fac =
+                reinterpret_cast<const SignBitFactors*>(code + (d + 7) / 8);
 
         // this is the baseline code
         //

@@ -76,6 +76,8 @@ struct RaBitQuantizer : Quantizer {
     //   the reconstructed code.
     // Basically, it seems to be related to the distributions of values, not
     //   values.
+    // For nb_bits > 1 the decode uses the sign bit and the ex-bits of every
+    //   dimension, so it has the accuracy of the multi-bit code.
     void decode(const uint8_t* codes, float* x, size_t n) const override;
 
     void decode_core(
