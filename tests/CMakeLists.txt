@@ -38,6 +38,7 @@ set(FAISS_TEST_SRC
   test_hamming.cpp
   test_mmap.cpp
   test_zerocopy.cpp
+  test_rabitq_decode.cpp
 )
 
 if(FAISS_ENABLE_SVS)
